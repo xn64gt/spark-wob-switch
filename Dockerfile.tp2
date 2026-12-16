@@ -1,0 +1,9 @@
+FROM spark-ds41f:1214-wob1
+COPY patched.sha256 tp2.sha256 tp2.patch /opt/spark-wob/
+RUN set -eu; cd /opt/spark-ds41f/candidate; \
+    sha256sum -c /opt/spark-wob/patched.sha256; \
+    patch --batch --forward -F 0 -p1 < /opt/spark-wob/tp2.patch; \
+    for f in tilelang/wob_sidecar.py model/model_state.py; do \
+        cp "spark_ds41/spark_ds41/$f" "/usr/local/lib/python3.14/dist-packages/spark_ds41/$f"; \
+    done; \
+    sha256sum -c /opt/spark-wob/tp2.sha256

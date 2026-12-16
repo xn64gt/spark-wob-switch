@@ -1,0 +1,366 @@
+--- a/spark_ds41/spark_ds41/direct_io/weightless.py
++++ b/spark_ds41/spark_ds41/direct_io/weightless.py
+@@ -103,3 +103,12 @@
+     if not overrides:
+         return base_defaults
+     return {**base_defaults, **overrides}
++
++# Site-local alias. There is no caller-selected file path or combination with GLP.
++BF_MODEL = "deepseek-v4.1-flash-blackfrost"
++BF_DIGEST = "59280fabec4e237aeaf4444051675c0e207a9587c8c1f7bb847d4af19f0062de"
++BF_KEY = "spark_wob_1214"
++
++
++def is_bf(sampling: Any) -> bool:
++    return (getattr(sampling, "extra_args", None) or {}).get(BF_KEY) == BF_DIGEST
+--- a/spark_ds41/spark_ds41/model/attention.py
++++ b/spark_ds41/spark_ds41/model/attention.py
+@@ -2824,6 +2824,11 @@
+         self._wo_projection_weights = TileLangWOProjection(
+             self.wo_a, self.wo_b, groups=groups
+         )
++        if not self.is_draft and 14 <= self.layer_id <= 39:
++            from spark_ds41.tilelang.wob_sidecar import load_shard
++            self._wo_projection_weights.attach_alternate(
++                load_shard(self.layer_id, self._attn_shard_rank, self.wo_b)
++            )
+         enable_sp = getattr(self._wo_projection_weights, "enable_sp", None)
+         if enable_sp is not None:
+             enable_sp(self._sp_wo_rank_groups())
+@@ -2850,7 +2855,7 @@
+                 )
+ 
+             def project(start, stop, out):
+-                self._wo_projection_weights(o[start:stop], out)
++                self._wo_projection_weights(o[start:stop], out, start=start)
+ 
+             return sp_rows.project_reduce_scatter(
+                 project,
+--- a/spark_ds41/spark_ds41/model/model.py
++++ b/spark_ds41/spark_ds41/model/model.py
+@@ -1104,6 +1104,8 @@
+         # GLP steering's row marks for the rows the layers hold: this rank's under
+         # sequence parallelism, the decoder's once CED compacts the step.
+         steer_rows: torch.Tensor | None = None
++        bf_case = getattr(self.glp, "bf_case", 0)
++        bf_rows = self.glp.bf_rows[:full_num_tokens] if bf_case == 3 else None
+         if self.glp is not None:
+             steer_rows = self.glp.step_rows(full_num_tokens)
+             if sp is not None:
+@@ -1133,6 +1135,8 @@
+                 steer_rows = gather_rows(
+                     self.glp.step_rows(full_num_tokens), ced_indices
+                 )
++            if bf_rows is not None:
++                bf_rows = gather_rows(bf_rows, ced_indices)
+             decoder_compacted = True
+         aux_hidden_states: list[torch.Tensor] = []
+         final_aux_recon: torch.Tensor | None = None  # avoid duplicate mhc_post call
+@@ -1226,6 +1230,16 @@
+                     steer_rows = gather_rows(
+                         self.glp.step_rows(full_num_tokens), boundary_indices
+                     )
++                # Keep full marks for SP. The projection slices them on its
++                # local rank, or slices the original rows for reduce-scatter.
++                if boundary_indices is not None and bf_rows is not None and not boundary_encoder_only:
++                    bf_rows = gather_rows(bf_rows, boundary_indices)
++                if 14 <= idx <= 39:
++                    proj = layer.attn._wo_projection_weights
++                    if proj.alternate is None:
++                        raise RuntimeError("Blackfrost projection was not bound")
++                    proj.bf_case = bf_case
++                    proj.bf_rows = bf_rows
+                 carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
+                 hidden_states = pre_mix = post_mix = res_mix = residual = None
+                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
+--- a/spark_ds41/spark_ds41/model/model_state.py
++++ b/spark_ds41/spark_ds41/model/model_state.py
+@@ -182,6 +182,12 @@
+         )
+         self.steered_requests: UvaBackedTensor | None = None
+         self._steered_req_ids: set[str] = set()
++        if self.steering is None or not self._steering_has_local_layers:
++            raise RuntimeError("The 1214 Blackfrost overlay requires the TP4 GLP runtime")
++        self._bf_ids: set[str] = set()
++        self.bf_requests = UvaBackedTensor(self.max_num_reqs, torch.int32)
++        self.steering.bf_rows = torch.zeros_like(self.steering.rows)
++        self.steering.bf_case = 0
+         self._steering_rows_dirty_len: int = 0
+         if self.steering is not None:
+             self.steered_requests = UvaBackedTensor(self.max_num_reqs, torch.int32)
+@@ -261,6 +267,11 @@
+         sampling = new_req_data.sampling_params
+         if self.steered_requests is not None:
+             steered = weightless.is_marked(sampling)
++            bf = weightless.is_bf(sampling)
++            if steered and bf:
++                raise ValueError("Conflicting inference variants")
++            self.bf_requests.np[req_index] = bf
++            (self._bf_ids.add if bf else self._bf_ids.discard)(new_req_data.req_id)
+             self.steered_requests.np[req_index] = steered
+             steered_ids = getattr(self, "_steered_req_ids", None)
+             if steered_ids is not None:
+@@ -304,6 +315,7 @@
+ 
+     def remove_request(self, req_id: str) -> None:
+         super().remove_request(req_id)
++        self._bf_ids.discard(req_id)
+         self._prefill_tokens.pop(req_id, None)
+         cached = getattr(self, "_prefetched_engram_ids", None)
+         if cached is not None and any(req[0] == req_id for req in cached[0][2]):
+@@ -510,6 +522,16 @@
+                 input_batch.req_ids
+             )
+             self.steering.step_active = has_steered
++            case = self.cudagraph_dispatch_case(input_batch)
++            self.steering.bf_case = case
++            if case == 3:
++                from spark_ds41.tilelang.glp_rows import mark_rows
++                mark_rows(
++                    self.steering.bf_rows[:num_tokens_padded],
++                    input_batch.idx_mapping[:num_reqs],
++                    input_batch.query_start_loc[:num_reqs + 1],
++                    self.bf_requests.copy_to_uva(),
++                )
+             if has_steered:
+                 from spark_ds41.tilelang.glp_rows import mark_rows
+ 
+@@ -729,7 +751,9 @@
+         if self.steering is not None and getattr(
+             self, "_steering_has_local_layers", True
+         ):
+-            return [0, 1]
++            # Stock, GLP (possibly mixed with stock), Blackfrost only,
++            # and mixed Blackfrost (possibly including both other modes).
++            return [0, 1, 2, 3]
+         return [0]
+ 
+     def filter_secondary_cudagraph_sizes(
+@@ -749,11 +773,13 @@
+     ) -> None:
+         del num_reqs, num_tokens
+         if self.steering is not None:
+-            self.steering.capture_enabled = bool(case_id > 0)
++            self.steering.capture_enabled = case_id in (1, 3)
++            self.steering.bf_case = case_id
+ 
+     def reset_cudagraph_capture_hook(self) -> None:
+         if self.steering is not None:
+             self.steering.capture_enabled = None
++            self.steering.bf_case = 0
+ 
+     def cudagraph_dispatch_case(self, batch_req_state: Any) -> int:
+         if (
+@@ -763,9 +789,11 @@
+         ):
+             return 0
+         steered_ids = getattr(self, "_steered_req_ids", None)
++        req_ids = batch_req_state.req_ids
++        if self._bf_ids and not self._bf_ids.isdisjoint(req_ids):
++            return 2 if self._bf_ids.issuperset(req_ids) else 3
+         if not steered_ids:
+             return 0
+-        req_ids = getattr(batch_req_state, "req_ids", ())
+         return int(not steered_ids.isdisjoint(req_ids))
+ 
+     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
+--- a/spark_ds41/spark_ds41/tilelang/wo.py
++++ b/spark_ds41/spark_ds41/tilelang/wo.py
+@@ -284,6 +284,17 @@
+         self.sp_rank_groups: tuple[int, ...] = ()
+         self.sp_shards: tuple[_Weight | _PeerWeight, ...] | None = None
+ 
++        self.alternate = None
++        self.bf_case = 0
++        self.bf_rows = None
++
++    def attach_alternate(self, shard) -> None:
++        # A second WO-B, sharing WO-A, compiled kernel shapes and communication.
++        from copy import copy
++        alt = copy(self)
++        alt.b = _Weight(shard, 1)
++        self.alternate = alt
++
+     def enable_sp(self, rank_groups: tuple[int, ...]) -> None:
+         """Record every TP rank's trimmed WO group count for SP local projection."""
+         self.sp_rank_groups = tuple(int(g) for g in rank_groups)
+@@ -315,6 +326,12 @@
+     def declare_kernels(self) -> None:
+         """Declare WO-A's and WO-B's kernels, plus SP peer WO-B shards when enabled."""
+         self.a.declare_kernels()
++        self._declare_b()
++        if self.alternate is not None:
++            self.alternate.sp_rank_groups = self.sp_rank_groups
++            self.alternate._declare_b()
++
++    def _declare_b(self) -> None:
+         self.b.declare_kernels()
+         if not self.sp_rank_groups:
+             return
+@@ -519,24 +536,35 @@
+         parts = torch.empty(
+             (world, local, self.hidden), dtype=torch.bfloat16, device=device
+         )
++        # A single all-to-all per layer, even when the batch spans models.
++        selected = self.alternate if self.bf_case == 2 else self
++        mask = sp_rows.local_slice(self.bf_rows).bool()[:, None] if self.bf_case == 3 else None
++
++        def project(peer, q, scales, part, real, local):
++            selected._project_sp_shard(peer, q, scales, part, real, local)
++            if mask is not None:
++                other = torch.empty_like(part)
++                self.alternate._project_sp_shard(peer, q, scales, other, real, local)
++                torch.where(mask, other, part, out=part)
++
+         if device.type == "cuda":
+             main = torch.cuda.current_stream(device)
+             side = sp_prefill._side_stream(device)
+             side.wait_stream(main)
+             with torch.cuda.stream(side):
+                 sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+-            self._project_sp_shard(
++            project(
+                 rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+             )
+             main.wait_stream(side)
+         else:
+             sp_rows.exchange_many_into((xq_send, xq_recv), (sf_send, sf_recv))
+-            self._project_sp_shard(
++            project(
+                 rank, xq_send[rank], sf_send[rank], parts[rank], real, local
+             )
+         for peer in range(world):
+             if peer != rank:
+-                self._project_sp_shard(
++                project(
+                     peer, xq_recv[peer], sf_recv[peer], parts[peer], real, local
+                 )
+         if then is not None:
+@@ -545,7 +573,7 @@
+             return parts
+         return collectives.rank_order_sum(list(parts.unbind(0)))
+ 
+-    def __call__(self, o: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
++    def __call__(self, o: torch.Tensor, out: torch.Tensor, *, start=0) -> torch.Tensor:
+         """Project WO-A's input ``o`` ([T, heads, head_dim] contiguous BF16, as the
+         sparse MLA kernels store it) into ``out`` ([T, hidden] BF16)."""
+         rows = o.shape[0]
+@@ -570,7 +598,13 @@
+         partials = views[0] if partial_specs else None
+         xq, sf = views[-2], views[-1]
+         self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
+-        _block32_gemm(self.b, xq, sf, out, rows)
++        selected = self.alternate if self.bf_case == 2 else self
++        _block32_gemm(selected.b, xq, sf, out, rows)
++        if self.bf_case == 3:
++            other = torch.empty_like(out)
++            _block32_gemm(self.alternate.b, xq, sf, other, rows)
++            mask = self.bf_rows[start:start + rows].bool()[:, None]
++            torch.where(mask, other, out, out=out)
+         return out
+ 
+ 
+--- a/vllm/vllm/entrypoints/serve/engine/serving.py
++++ b/vllm/vllm/entrypoints/serve/engine/serving.py
+@@ -58,7 +58,7 @@
+             self.request_logger.log_request_body(request)
+ 
+         error_response = None
+-        if weightless.is_steered_model(request.model) and (
++        if (weightless.is_steered_model(request.model) or request.model == weightless.BF_MODEL) and (
+             not self.serves_steered_model or getattr(request, "use_beam_search", False)
+         ):
+             return self.create_error_response(
+@@ -116,12 +116,16 @@
+             extra_args is not None and weightless.EXTRA_ARGS_KEY in extra_args
+         ):
+             extra_args = weightless.mark(extra_args, is_steered)
+-        sampling_params.extra_args = extra_args
++        flags = dict(extra_args or {})
++        flags.pop(weightless.BF_KEY, None)
++        if model_name == weightless.BF_MODEL:
++            flags[weightless.BF_KEY] = weightless.BF_DIGEST
++        sampling_params.extra_args = flags or None
+ 
+     def _served_model_name(
+         self, request: AnyRequest, lora_request: LoRARequest | None
+     ) -> str:
+-        if lora_request is None and weightless.is_steered_model(request.model):
++        if lora_request is None and (weightless.is_steered_model(request.model) or request.model == weightless.BF_MODEL):
+             return request.model
+         return self.models.model_name(lora_request)
+ 
+--- a/vllm/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/vllm/v1/core/kv_cache_utils.py
+@@ -711,6 +711,8 @@
+         if start_token_idx == 0 and weightless.is_marked(request.sampling_params)
+         else []
+     )
++    if start_token_idx == 0 and weightless.is_bf(request.sampling_params):
++        steering_keys.append((weightless.BF_KEY, weightless.BF_DIGEST))
+     extra_keys: list[Any] = (
+         lora_extra_keys
+         + mm_extra_keys
+--- a/vllm/vllm/entrypoints/launchers/api_server/app_state.py
++++ b/vllm/vllm/entrypoints/launchers/api_server/app_state.py
+@@ -57,6 +57,8 @@
+     else:
+         request_logger = None
+ 
++    from spark_ds41.direct_io.weightless import BF_MODEL
++    served_model_names = [*served_model_names, BF_MODEL]
+     base_model_paths = [
+         BaseModelPath(name=name, model_path=args.model) for name in served_model_names
+     ]
+--- /dev/null
++++ b/spark_ds41/spark_ds41/tilelang/wob_sidecar.py
+@@ -0,0 +1,49 @@
++"""Digest-pinned TP4 shards for the 1214 Blackfrost WO-B projection."""
++from functools import cache
++import hashlib
++import json
++from types import SimpleNamespace
++from pathlib import Path
++
++import torch
++
++from spark_ds41.direct_io.weightless import BF_DIGEST
++
++
++@cache
++def _verified_file():
++    f = Path('/wob/extra.safetensors').open('rb')
++    if hashlib.file_digest(f, 'sha256').hexdigest() != BF_DIGEST:
++        raise RuntimeError('Incorrect Blackfrost WO-B file')
++    f.seek(0)
++    n = int.from_bytes(f.read(8), 'little')
++    hdr = json.loads(f.read(n))
++    expected = {f'layers.{i}.attn.wo_b.{k}' for i in range(14,40) for k in ('weight','scale')}
++    if set(hdr) != expected:
++        raise RuntimeError('Invalid 1214 WO-B tensor set')
++    return f, 8 + n, hdr
++
++
++def load_shard(index, rank, original):
++    from vllm.distributed import get_tensor_model_parallel_world_size
++    import os
++    if get_tensor_model_parallel_world_size() != 4 or rank not in range(4):
++        raise RuntimeError('TP4 only')
++    f, start, hdr = _verified_file()
++
++    def read(part, ref, fmt, shape):
++        spec = hdr[f'layers.{index}.attn.wo_b.{part}']
++        if spec['shape'] != shape or spec['dtype'] != fmt or ref.element_size() != 1:
++            raise RuntimeError('Incorrect FP8 layout')
++        a, b = spec['data_offsets']
++        raw = bytearray(os.pread(f.fileno(), b-a, start+a))
++        full = torch.frombuffer(raw, dtype=torch.uint8).view(shape)
++        block = full.chunk(4, dim=1)[rank].contiguous()
++        if block.shape != ref.shape:
++            raise RuntimeError('Wrong WO-B partition')
++        return block.to(ref.device).view(ref.dtype)
++
++    return SimpleNamespace(
++        weight=read('weight', original.weight, 'F8_E4M3', [5120,8192]),
++        weight_scale_inv=read('scale', original.weight_scale_inv, 'F8_E8M0', [160,256]),
++    )

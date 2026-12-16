@@ -1,0 +1,16 @@
+Spark WO-B Switch
+Changes copyright 2026 Spark WO-B Switch contributors
+
+The patch modifies portions of spark-ds41f by Christopher Owen, and vLLM.
+Copyright contributors to the vLLM project. Licensed under Apache 2.0.
+See the file headers in the upstream sources for individual credits.
+
+Upstream release and source revisions
+https://github.com/christopherowen/spark-ds41f/tree/585cf27ce4ceaa7bc083a3b6899d7c99daf05406
+https://github.com/vllm-project/vllm/tree/f07ca06331e194be6b7ef56504f38a0f258535ee
+
+Changes include per-request model selection, graph dispatch, prefix hashing,
+alternative WO-B loading, and per-token projection selection. engine.patch
+and tp2.patch identify each changed file. This is an independent experiment.
+No model weights, GLP vectors, containers or upstream snapshots are included.
+Their licenses apply separately.

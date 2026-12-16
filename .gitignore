@@ -1,0 +1,6 @@
+__pycache__/
+*.local.json
+*.safetensors
+*.gguf
+.env
+*.log

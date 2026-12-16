@@ -1,0 +1,43 @@
+--- a/spark_ds41/spark_ds41/tilelang/wob_sidecar.py
++++ b/spark_ds41/spark_ds41/tilelang/wob_sidecar.py
+@@ -1,4 +1,4 @@
+-"""Digest-pinned TP4 shards for the 1214 Blackfrost WO-B projection."""
++"""Digest-pinned TP2 shards for the 1214 Blackfrost WO-B projection."""
+ from functools import cache
+ import hashlib
+ import json
+@@ -25,10 +25,11 @@
+ 
+ 
+ def load_shard(index, rank, original):
+-    from vllm.distributed import get_tensor_model_parallel_world_size
++    from vllm.distributed import get_tensor_model_parallel_world_size, get_pp_group
+     import os
+-    if get_tensor_model_parallel_world_size() != 4 or rank not in range(4):
+-        raise RuntimeError('TP4 only')
++    if (get_tensor_model_parallel_world_size() != 2 or get_pp_group().world_size != 1
++            or rank not in range(2)):
++        raise RuntimeError('TP2 only')
+     f, start, hdr = _verified_file()
+ 
+     def read(part, ref, fmt, shape):
+@@ -38,7 +39,7 @@
+         a, b = spec['data_offsets']
+         raw = bytearray(os.pread(f.fileno(), b-a, start+a))
+         full = torch.frombuffer(raw, dtype=torch.uint8).view(shape)
+-        block = full.chunk(4, dim=1)[rank].contiguous()
++        block = full.chunk(2, dim=1)[rank].contiguous()
+         if block.shape != ref.shape:
+             raise RuntimeError('Wrong WO-B partition')
+         return block.to(ref.device).view(ref.dtype)
+--- a/spark_ds41/spark_ds41/model/model_state.py
++++ b/spark_ds41/spark_ds41/model/model_state.py
+@@ -183,7 +183,7 @@
+         self.steered_requests: UvaBackedTensor | None = None
+         self._steered_req_ids: set[str] = set()
+         if self.steering is None or not self._steering_has_local_layers:
+-            raise RuntimeError("The 1214 Blackfrost overlay requires the TP4 GLP runtime")
++            raise RuntimeError("The 1214 Blackfrost overlay requires the TP2 GLP runtime")
+         self._bf_ids: set[str] = set()
+         self.bf_requests = UvaBackedTensor(self.max_num_reqs, torch.int32)
+         self.steering.bf_rows = torch.zeros_like(self.steering.rows)

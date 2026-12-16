@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!engine.patch
+!parent.sha256
+!patched.sha256
+!Dockerfile.tp2
+!tp2.sha256
+!tp2.patch
