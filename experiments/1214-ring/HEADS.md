@@ -1,5 +1,7 @@
 # Keeping the three modes separate during full-head prefill
 
+**Follow-up experiment.** [Reuse the early layers shared by all active modes](EARLY.md) extends the stock-only integration below. It switches layouts at an index source boundary.
+
 [Christopher Owen's experimental encoder](https://github.com/christopherowen/spark-ds41f/tree/812e95e95f883b4941a74130f020d8d2c7f5f916/experiments/2026-12-17-prefill-sp-full-heads) runs all attention heads for a subset of prompt tokens per Spark. The [independent ring comparison](https://github.com/christopherowen/spark-ds41f/issues/1432) describes the related approach in ds41-fast. Credit for the encoder implementation belongs upstream.
 
 The integration problem is that the replicated projection contains **stock** weights. Blackfrost replaces that projection in 26 layers. Dispatching an alternate request through the new stock-only path would give the wrong model, even if the server returned a normal-looking answer.

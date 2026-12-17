@@ -1,0 +1,76 @@
+--- a/spark_ds41/model/attention.py
++++ b/spark_ds41/model/attention.py
+@@ -66,24 +66,38 @@
+ # the full-row indexer twice and compares its own rows with the split result.
+ _INDEX_SPLIT_CHECK = False
+ 
+-# Only the active stock-only SP step can use the replicated stock WO-B.
+-# Mixed batches keep the existing distributed per-row projection and GLP.
+-_STOCK_SP = ContextVar("stock_sp_prefill", default=False)
++# The encoder shares top-k rows within [2, 8), [8, 14) and [14, 20).
++# A step may change attention layouts only at a new index source.
++_FULL_SP_STOP = ContextVar("full_sp_stop", default=0)
++_SITE_GLP_LAYERS = frozenset(range(11, 38))
++
++
++def _full_sp_stop(glp):
++    if getattr(glp, "capture_enabled", None) is not None:
++        return 0
++    case = getattr(glp, "bf_case", None)
++    active = getattr(glp, "step_active", None)
++    if case == 0 and active is False:
++        return 20
++    if (getattr(glp, "layers", None) != _SITE_GLP_LAYERS
++            or getattr(glp, "hook_point", None) != "hc_fold_pre_engram"):
++        return 0
++    if case in (1, 3) and active is True:
++        # GLP starts at 11, inside the group whose index source is layer 8.
++        return 8
++    if case in (2, 3) and active is False:
++        # Blackfrost starts at 14, itself an index source.
++        return 14
++    return 0
+ 
+ 
+ @contextmanager
+ def stock_sp_prefill(glp):
+-    eligible = (
+-        getattr(glp, "bf_case", None) == 0
+-        and getattr(glp, "step_active", None) is False
+-        and getattr(glp, "capture_enabled", None) is None
+-    )
+-    token = _STOCK_SP.set(eligible)
++    token = _FULL_SP_STOP.set(_full_sp_stop(glp))
+     try:
+         yield
+     finally:
+-        _STOCK_SP.reset(token)
+-
++        _FULL_SP_STOP.reset(token)
+ 
+ 
+ def _source(prefix, layer):
+@@ -1750,7 +1764,7 @@
+ 
+     def _can_use_sp_full_heads(self, sp_rows, swa) -> bool:
+         """Whether this forward step can run complete-query local SP attention."""
+-        if not _STOCK_SP.get():
++        if not (0 <= getattr(self, "layer_id", -1) < _FULL_SP_STOP.get()):
+             return False
+         if (
+             sp_rows is None
+@@ -1932,7 +1946,13 @@
+                 else None
+             )
+             if self._can_use_sp_full_heads(sp_rows, swa):
+-                if getattr(self, "layer_id", -1) in (0, 2, 14, 19) and not getattr(
++                stop = _FULL_SP_STOP.get()
++                if stop in (8, 14) and self.layer_id == stop - 1 and not getattr(
++                    self, "_early_sp_logged", False
++                ):
++                    self._early_sp_logged = True
++                    logger.info("[early_sp] active stop=%d layer=%d rows=%d", stop, self.layer_id, sp_rows.num_tokens)
++                if stop == 20 and getattr(self, "layer_id", -1) in (0, 2, 14, 19) and not getattr(
+                     self, "_stock_sp_logged", False
+                 ):
+                     self._stock_sp_logged = True
