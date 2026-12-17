@@ -1,0 +1,14 @@
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -483,6 +483,11 @@
+             if not valid:
+                 continue
+             anchored_ends: set[int] = {max_full_end}
++            # The bounded replay tail may sit one aligned block before
++            # max_full_end. Avoid aging it ahead of older segment tails.
++            if self.prefix_replay_tokens > 1 and self.retention_interval:
++                resend = max(0, request.num_prompt_tokens - self.prefix_replay_tokens)
++                anchored_ends.add(resend // align * align)
+             below = [
+                 item
+                 for item in valid
